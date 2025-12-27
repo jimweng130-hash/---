@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MediaPipe 數學戰機 (無負數版)</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; }
+        
+        /* 遊戲主畫面 */
+        canvas { 
+            display: block; 
+            transform: scaleX(-1); /* 遊戲畫面鏡像翻轉，操作才直覺 */
+        }
+
+        /* 視訊小視窗 (右下角) */
+        #video-input {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 320px;      /* 視窗寬度 */
+            height: 240px;     /* 視窗高度 */
+            object-fit: cover; /* 保持比例填滿 */
+            transform: scaleX(-1); /* 視訊也要鏡像，才跟遊戲方向一致 */
+            border: 4px solid #00ffcc; /* 科技感邊框 */
+            border-radius: 10px;
+            z-index: 10;       /* 確保在最上層 */
+            box-shadow: 0 0 15px rgba(0, 255, 204, 0.5);
+        }
+
+        /* UI 層 */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; display: flex; flex-direction: column; justify-content: space-between;
+            z-index: 5;
+        }
+        #score-board { color: #00ffcc; font-size: 24px; padding: 20px; text-shadow: 0 0 10px #00ffcc; }
+        #question-box { 
+            align-self: center; margin-top: 20px; 
+            background: rgba(0, 0, 0, 0.7); color: white; 
+            padding: 15px 40px; border-radius: 50px; border: 2px solid #00ffcc;
+            font-size: 40px; font-weight: bold;
+        }
+        
+        /* 載入畫面 */
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: white; font-size: 24px; background: rgba(0,0,0,0.8); padding: 30px; border-radius: 10px;
+            pointer-events: auto; cursor: pointer; text-align: center; border: 1px solid #555; z-index: 20;
+        }
+    </style>
+</head>
+<body>
+
+    <video id="video-input" autoplay playsinline></video>
+    
+    <canvas id="game-canvas"></canvas>
+
+    <div id="ui-layer">
+        <div id="question-box">載入中...</div>
+        <div id="score-board">分數: 0</div>
+    </div>
+
+    <div id="loading" onclick="startGame()">
+        正在載入 AI 模型...<br>
+        <span style="font-size: 0.8em; color: #aaa;">(請允許攝影機權限)</span>
+    </div>
+
+    <script type="module">
+        import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0";
+
+        let handLandmarker = undefined;
+        let runningMode = "VIDEO";
+        const video = document.getElementById("video-input");
+        const canvas = document.getElementById("game-canvas");
+        const ctx = canvas.getContext("2d");
+        const loadingDiv = document.getElementById("loading");
+        const questionBox = document.getElementById("question-box");
+        const scoreBoard = document.getElementById("score-board");
+
+        let lastVideoTime = -1;
+        let results = undefined;
+        let gameActive = false;
+        
+        // 遊戲變數
+        let score = 0;
+        let jetX = window.innerWidth / 2;
+        let jetY = window.innerHeight - 100;
+        let currentQuestion = { q: "Start", ans: 0 };
+        let targets = []; 
+
+        // 1. 初始化 MediaPipe
+        const createHandLandmarker = async () => {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+            );
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                    delegate: "GPU"
+                },
+                runningMode: runningMode,
+                numHands: 1
+            });
+            loadingDiv.innerHTML = "點擊畫面開始遊戲<br>👆 舉起食指控制戰機";
+        };
+
+        createHandLandmarker();
+
+        // 2. 啟動攝影機
+        async function enableCam() {
+            if (!handLandmarker) return;
+
+            const constraints = { video: { width: 1280, height: 720 } };
+            navigator.mediaDevices.getUserMedia(constraints).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", predictWebcam);
+            });
+            
+            loadingDiv.style.display = "none";
+            gameActive = true;
+            resizeCanvas();
+            generateQuestion();
+        }
+
+        window.startGame = enableCam;
+        window.addEventListener('resize', resizeCanvas);
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+
+        // 3. 數學邏輯 (已修正：無負數)
+        function generateQuestion() {
+            let a = Math.floor(Math.random() * 20) + 1; // 數字範圍 1~20
+            let b = Math.floor(Math.random() * 20) + 1;
+            const isPlus = Math.random() > 0.5;
+            
+            if (isPlus) {
+                currentQuestion.ans = a + b;
+                currentQuestion.q = `${a} + ${b} = ?`;
+            } else {
+                // 減法邏輯：確保 a >= b
+                if (b > a) {
+                    let temp = a; a = b; b = temp; // 交換數值
+                }
+                currentQuestion.ans = a - b;
+                currentQuestion.q = `${a} - ${b} = ?`;
+            }
+
+            questionBox.innerText = currentQuestion.q;
+            
+            // 生成答案隕石
+            targets = [];
+            let correctIndex = Math.floor(Math.random() * 3);
+            for(let i=0; i<3; i++) {
+                let val;
+                if (i === correctIndex) {
+                    val = currentQuestion.ans;
+                } else {
+                    // 生成錯誤答案，且確保不小於 0
+                    do {
+                        val = currentQuestion.ans + (Math.floor(Math.random() * 10) - 5);
+                    } while (val === currentQuestion.ans || val < 0); 
+                }
+                
+                targets.push({
+                    x: (canvas.width / 4) * (i + 1),
+                    y: -50,
+                    value: val,
+                    radius: 35,
+                    speed: 3 + Math.random() * 2,
+                    color: i === correctIndex ? 'target' : 'decoy' // 邏輯標記，不顯示顏色給玩家看
+                });
+            }
+        }
+
+        // 4. 繪製與遊戲迴圈
+        async function predictWebcam() {
+            let startTimeMs = performance.now();
+            
+            if (lastVideoTime !== video.currentTime) {
+                lastVideoTime = video.currentTime;
+                results = handLandmarker.detectForVideo(video, startTimeMs);
+            }
+
+            // 清空畫布 (背景維持黑色星空，不顯示攝影機畫面，因為攝影機在右下角了)
+            ctx.fillStyle = "#000000"; 
+            ctx.fillRect(0,0, canvas.width, canvas.height);
+            
+            // 畫一些背景星星裝飾
+            drawStars();
+
+            // 更新戰機位置
+            if (results.landmarks && results.landmarks.length > 0) {
+                const landmarks = results.landmarks[0];
+                const indexFingerTip = landmarks[8];
+                
+                // 座標轉換 (x 翻轉)
+                jetX = indexFingerTip.x * canvas.width; 
+                jetY = indexFingerTip.y * canvas.height;
+            }
+
+            drawJet(jetX, jetY);
+            updateTargets();
+
+            if (gameActive) {
+                window.requestAnimationFrame(predictWebcam);
+            }
+        }
+
+        // 簡單的星空背景
+        function drawStars() {
+            ctx.fillStyle = "white";
+            for(let i=0; i<10; i++) {
+                ctx.beginPath();
+                // 隨機閃爍星星
+                if(Math.random() > 0.9) {
+                    let sx = Math.random() * canvas.width;
+                    let sy = Math.random() * canvas.height;
+                    ctx.arc(sx, sy, 2, 0, Math.PI*2);
+                    ctx.fill();
+                }
+            }
+        }
+
+        function drawJet(x, y) {
+            // 戰機光暈
+            ctx.save();
+            ctx.shadowBlur = 20;
+            ctx.shadowColor = "#00ffcc";
+            
+            // 機身
+            ctx.beginPath();
+            ctx.moveTo(x, y - 40); 
+            ctx.lineTo(x - 25, y + 25);
+            ctx.lineTo(x, y + 15); 
+            ctx.lineTo(x + 25, y + 25);
+            ctx.closePath();
+            ctx.fillStyle = "#00ffcc";
+            ctx.fill();
+            
+            // 噴射火焰
+            ctx.beginPath();
+            ctx.moveTo(x - 5, y + 15);
+            ctx.lineTo(x + 5, y + 15);
+            ctx.lineTo(x, y + 35 + Math.random() * 10);
+            ctx.fillStyle = "#ffaa00";
+            ctx.fill();
+            
+            ctx.restore();
+        }
+
+        function updateTargets() {
+            for (let i = 0; i < targets.length; i++) {
+                let t = targets[i];
+                t.y += t.speed;
+
+                // 繪製隕石本體
+                ctx.beginPath();
+                ctx.arc(t.x, t.y, t.radius, 0, Math.PI * 2);
+                // 使用漸層色讓它看起來像隕石
+                let grad = ctx.createRadialGradient(t.x, t.y, 5, t.x, t.y, t.radius);
+                grad.addColorStop(0, "#ff8888");
+                grad.addColorStop(1, "#aa0000");
+                ctx.fillStyle = grad;
+                ctx.fill();
+                
+                // 邊框
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = "white";
+                ctx.stroke();
+
+                // 繪製數字
+                ctx.save();
+                ctx.scale(-1, 1); 
+                ctx.fillStyle = "white";
+                ctx.font = "bold 28px Arial";
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.shadowColor = "black";
+                ctx.shadowBlur = 5;
+                ctx.fillText(t.value, -t.x, t.y);
+                ctx.restore();
+
+                // 碰撞偵測
+                let dist = Math.hypot(jetX - t.x, jetY - t.y);
+                if (dist < t.radius + 20) {
+                    if (t.value === currentQuestion.ans) {
+                        score += 10;
+                        scoreBoard.innerText = `分數: ${score}`;
+                        scoreBoard.style.color = "#00ff00";
+                        generateQuestion(); // 答對換題
+                        return; // 結束迴圈避免錯誤
+                    } else {
+                        score -= 5;
+                        if(score < 0) score = 0;
+                        scoreBoard.style.color = "#ff0000";
+                        scoreBoard.innerText = `分數: ${score}`;
+                        targets.splice(i, 1);
+                        i--;
+                    }
+                } else if (t.y > canvas.height) {
+                    targets.splice(i, 1);
+                    i--;
+                    if(targets.length === 0) generateQuestion(); // 全部漏接就換題
+                }
+            }
+        }
+    </script>
+</body>
+</html>
